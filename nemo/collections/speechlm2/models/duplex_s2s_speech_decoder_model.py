@@ -46,6 +46,9 @@ from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, NeuralT
 from nemo.utils import logging
 import os
 import torchaudio
+import json
+from collections import defaultdict
+from torch.nn.utils.rnn import pad_sequence
 
 class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
     def __init__(self, cfg: dict) -> None:
@@ -99,8 +102,11 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
             torch.tensor([self.speech_bos_id, self.speech_eos_id, self.speech_delay_id], device=self.device),
         )
 
-        self._use_fsdp = False
+        self._use_fsdp = self.cfg.get("use_fsdp", False)
         self._use_tp = False
+        # Storage for collecting validation results across GPUs
+        self.validation_results = defaultdict(list)
+        #self.silence_tokens = self.generate_silence_tokens(16000, self._num_codebooks)
 
     @property
     def speech_vocab_size(self):
@@ -121,6 +127,11 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
     def speech_delay_id(self) -> int:
         """Indicates start of inference (the very first frame)."""
         return self._codebook_size + 2
+
+    @property
+    def speech_nosil_id(self) -> int:
+        """Indicates speech when there is function calling in the text channel."""
+        return self.speech_eos_id
 
     @property
     def text_vocab_size(self):
@@ -301,7 +312,12 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
         for m in (self.perception.preprocessor, self.perception.encoder, self.llm, self.speech_generation):
             if is_frozen(m):
                 m.eval()
-        inputs = self.prepare_inputs(batch)
+        
+        if 'call_responses' in batch and 'instructions' in batch and batch['instructions'] is not None: # add function calling channel
+            inputs = self.prepare_inputs_fc(batch)
+        else:
+            inputs = self.prepare_inputs(batch)
+            
         forward_outputs = self(
             inputs["input_embeds"],
             input_audio_tokens=inputs["input_audio_tokens"],
@@ -354,6 +370,66 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
         # This mos evaluation is relied on UTMOSv2,
         # it is not very accurate since generated audio contains long silence segments.
         # self.mos = MOS().reset()
+    
+    def save_validation_results_as_json(self, prefix="val"):
+        """
+        Save validation results as JSON files, gathering from all GPUs but writing only from GPU 0.
+              
+        Files are saved in JSONL format (one JSON object per line) in the following structure:
+        - {prefix}_all_results.jsonl: All results combined
+        - {prefix}_{dataset_name}_results.jsonl: Results per dataset
+        
+        Args:
+            prefix (str): Prefix for the output files (default: "val" for validation, "test" for testing)
+        """
+        if not self.validation_results:
+            return
+            
+        # Gather results from all GPUs
+        all_results = {}
+        for name, results in self.validation_results.items():
+            # Convert results to a format that can be gathered
+            if dist.is_initialized():
+                gathered_results = [None] * dist.get_world_size()
+                dist.all_gather_object(gathered_results, results)
+                
+                # Combine results from all GPUs
+                combined_results = []
+                for gpu_results in gathered_results:
+                    if gpu_results is not None:
+                        combined_results.extend(gpu_results)
+            else:
+                # Single GPU case
+                combined_results = results
+            
+            all_results[name] = combined_results
+        
+        # Save JSON files only from GPU 0
+        if not dist.is_initialized() or dist.get_rank() == 0:
+            save_dir = self.cfg.get("json_save_path", None)
+            if save_dir is None:
+                save_dir = os.path.join(self.trainer.log_dir, f"{prefix}_results")
+            
+            os.makedirs(save_dir, exist_ok=True)
+            
+            # Save combined results
+            combined_file = os.path.join(save_dir, f"{prefix}_all_results.jsonl")
+            with open(combined_file, 'w', encoding='utf-8') as f:
+                for name, results in all_results.items():
+                    for result in results:
+                        f.write(json.dumps(result, ensure_ascii=False) + '\n')
+            
+            # Save per-dataset results
+            for name, results in all_results.items():
+                dataset_file = os.path.join(save_dir, f"{prefix}_{name}_results.jsonl")
+                with open(dataset_file, 'w', encoding='utf-8') as f:
+                    for result in results:
+                        f.write(json.dumps(result, ensure_ascii=False) + '\n')
+            
+            logging.info(f"Validation results saved to {save_dir}")
+        
+        # Clear the results for next epoch
+        self.validation_results.clear()
 
     def on_validation_epoch_end(self, prefix="val") -> None:
         asr_bleu = self.asr_bleu.compute()
@@ -365,6 +441,20 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
         # mos = self.mos.compute()
         # for k, m in mos.items():
         #     self.log(f"{prefix}_{k}", m.to(self.device), on_epoch=True, sync_dist=True)
+        # Save validation results as JSON
+        self.save_validation_results_as_json(prefix=prefix)
+
+    def transcribe_audio(self, audio, audio_lens):
+        if audio_lens is None:
+            audio_lens = [audio.shape[1]] * audio.shape[0]
+        
+        hyps = self.asr_bleu.asr.transcribe(
+            [aud[:alen] for aud, alen in zip(audio, audio_lens)],
+            batch_size=audio.shape[0],
+            verbose=False,
+        )
+        hyps = [hyp.text for hyp in hyps]
+        return hyps
 
     def validation_step(self, batch: dict, batch_idx: int):
         for name, dataset_batch in batch.items():
@@ -391,12 +481,30 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
             #     pred_audios=pred_audios,
             #     tmp_dir=os.path.join(self.cfg.get('audio_save_path'), "tmp"),
             # )
+                        # Get ASR hypotheses for the generated audio
+            with fp32_precision():  # torchaudio resample is fragile to bfloat16 default dtype as well
+              
+                asr_hyps = self.transcribe_audio(results["audio"], results["audio_len"])
+                target_audio_hyps = self.transcribe_audio(dataset_batch["target_audio"], dataset_batch["target_audio_lens"])
 
-            self.asr_bleu.update(
+            # Collect results for JSON saving
+            for i in range(len(dataset_batch["target_texts"])):
+                result_entry = {
+                    "text": dataset_batch["target_texts"][i],
+                    "pred_text": results["text"][i],
+                    "speech_preds_transcribed": asr_hyps[i],
+                    "speech_answers_transcribed": target_audio_hyps[i],
+                    "sample_id": dataset_batch["sample_id"][i] if "sample_id" in dataset_batch else i,
+                    "dataset_name": name
+                }
+                self.validation_results[name].append(result_entry)
+
+            self.asr_bleu.update_v2(
                 name=name,
                 refs=dataset_batch["target_texts"],
                 pred_audio=pred_audios,
                 pred_audio_lens=(results["audio_len"] / 22050 * 16000).to(torch.long),
+                asr_hyps=asr_hyps
             )
 
             self.bleu.update(name=name, refs=dataset_batch["target_texts"], hyps=results["text"])
@@ -410,16 +518,16 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
 
             pred_audio = pred_audios[i]
             user_audio = dataset_batch["source_audio"][i]
-
+            target_audio = dataset_batch["target_audio"][i]
 
             T1 = pred_audio.shape[0]
             T2 = user_audio.shape[0]
-            max_len = max(T1, T2)
-
+            T3 = target_audio.shape[0]
+            max_len = max(T1, T2, T3)
 
             pred_audio_padded = torch.nn.functional.pad(pred_audio, (0, max_len - T1), mode='constant', value=0)
             user_audio_padded = torch.nn.functional.pad(user_audio, (0, max_len - T2), mode='constant', value=0)
-
+            target_audio_padded = torch.nn.functional.pad(target_audio, (0, max_len - T3), mode='constant', value=0)
             stereo_audio = torch.stack([user_audio_padded, pred_audio_padded], dim=0)
 
             sample_id = dataset_batch['sample_id'][i]
@@ -427,10 +535,28 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
                 sample_id = dataset_batch['target_texts'][i][:15].replace(" ", "_")
 
             save_filename = os.path.join(save_path, f"{sample_id}.wav")
-
+            save_filename_user = os.path.join(save_path, f"{sample_id}_user.wav")
+            save_filename_pred = os.path.join(save_path, f"{sample_id}_pred.wav")
+            save_filename_target = os.path.join(save_path, f"{sample_id}_target.wav")
             torchaudio.save(
                 save_filename,
                 stereo_audio.float().cpu(),
+                16000
+            )
+            
+            torchaudio.save(
+                save_filename_user,
+                user_audio_padded.unsqueeze(0).float().cpu(),
+                16000
+            )
+            torchaudio.save(
+                save_filename_pred,
+                pred_audio_padded.unsqueeze(0).float().cpu(),
+                16000
+            )
+            torchaudio.save(
+                save_filename_target,
+                target_audio_padded.unsqueeze(0).float().cpu(),
                 16000
             )
 
@@ -661,3 +787,319 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
             self.lm_head = fully_shard(self.lm_head, **fsdp_config)
             self.perception = fully_shard(self.perception, **fsdp_config)
             self.speech_generation = fully_shard(self.speech_generation, **fsdp_config)
+
+    def generate_silence_tokens(self, time_steps: int, num_codebooks: int) -> torch.Tensor:
+            """
+            Generate silence tokens with the given time steps and number of codebooks.
+            
+            Args:
+                time_steps (int): Number of time steps (rows) in the output tensor
+                num_codebooks (int): Number of codebooks (columns) in the output tensor
+                
+            Returns:
+                torch.Tensor: Tensor of shape (time_steps, num_codebooks) containing silence tokens
+            """
+            # generate silence tokens
+            with torch.no_grad():
+                silence_tokens , silence_tokens_lens = self.audio_codec.encode(audio = torch.zeros(1,16000,dtype=self.audio_codec.dtype,device=self.audio_codec.device),audio_len = torch.tensor([16000], device=self.audio_codec.device))
+                unique_values = silence_tokens[0, :, 0]
+            
+            return unique_values
+
+    def create_silence_encoded(self, codes: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            with fp32_precision(), torch.autocast(
+                device_type=self.device.type, dtype=torch.bfloat16
+                ):
+                codes_len = torch.tensor([codes.shape[0]], device=codes.device)
+                audio, audio_lens = self.audio_codec.decode(
+                            tokens = codes.unsqueeze(0).transpose(1, 2), 
+                            tokens_len = codes_len
+                        ) 
+                audio = resample(audio, 22050, 16000)
+                audio_lens = torch.tensor([audio.shape[1]], device=audio.device)
+                encoded,encoded_lens = self.perception(
+                    input_signal=audio, input_signal_length=audio_lens
+                )
+                encoded = encoded.squeeze(0)
+                
+                # Ensure encoded shape[0] matches codes.shape[0]
+                codes_length = codes.shape[0]
+                encoded_length = encoded.shape[0]
+                
+                if encoded_length > codes_length:
+                    # Cut the difference from the end
+                    encoded = encoded[:codes_length]
+                elif encoded_length < codes_length:
+                    # Repeat the last column to match the codes length
+                    diff = codes_length - encoded_length
+                    last_column = encoded[-1:].repeat(diff, 1)
+                    encoded = torch.cat([encoded, last_column], dim=0)
+        
+        return encoded
+
+    def convert_to_silence_tokens(self, speech_nosil_tokens):
+        """
+        Convert speech_nosil_id tokens to actual silence tokens through decode-encode process.
+        
+        Args:
+            speech_nosil_tokens: Tensor of shape [time_steps, num_codebooks] with speech_nosil_id values
+            
+            
+        Returns:
+            silence_tokens: Tensor of shape [time_steps, num_codebooks] with actual silence tokens
+        """
+        
+        
+        # Decode tokens to speech
+        with torch.no_grad():
+            with fp32_precision(), torch.autocast(
+                device_type=self.device.type, dtype=torch.bfloat16
+                ):
+
+                speech_nosil_tokens_lengths = torch.tensor([speech_nosil_tokens.shape[0]], device=speech_nosil_tokens.device)
+
+                audio, audio_lens = self.audio_codec.decode(
+                    tokens = speech_nosil_tokens.unsqueeze(0).transpose(1, 2), 
+                    tokens_len = speech_nosil_tokens_lengths
+                ) 
+                
+                pure_silence = torch.full_like(audio, fill_value=0.0)
+                pure_silence_lengths = torch.tensor([pure_silence.shape[1]], device=pure_silence.device)               
+                silence_tokens , silence_tokens_lens = self.audio_codec.encode(
+                    audio = pure_silence,
+                    audio_len = pure_silence_lengths
+                )
+                
+                            
+                silence_tokens = silence_tokens.transpose(1, 2).squeeze(0)
+                pure_silence_1 = torch.zeros(1,16000,device=pure_silence.device)
+                pure_silence_1_lengths = torch.tensor([pure_silence_1.shape[1]], device=pure_silence.device)
+                silence_tokens_1 , silence_tokens_lens_1 = self.audio_codec.encode(
+                    audio = pure_silence_1,
+                    audio_len = pure_silence_1_lengths
+                )
+                unique_values = silence_tokens_1[0, :, 0]
+                silence_tokens_repeated = unique_values.repeat(n, 1)
+                # Ensure the length matches speech_nosil_tokens_lengths
+                if silence_tokens.shape[0] > speech_nosil_tokens_lengths[0]:
+                    # Truncate if too long
+                    silence_tokens = silence_tokens[:speech_nosil_tokens_lengths[0]]
+                if silence_tokens.shape[0] < speech_nosil_tokens_lengths[0]:
+                    padding_needed = speech_nosil_tokens_lengths[0] - silence_tokens.shape[0]  
+                    
+                    last_n_rows = silence_tokens[-padding_needed:]  
+
+                    silence_tokens = torch.cat([silence_tokens, last_n_rows], dim=0)
+                
+                
+                return silence_tokens
+
+    def prepare_inputs_fc(self, batch: dict):
+        """
+        Similar to DuplexS2SModel.prepare_inputs, with following changes:
+            (1) Add 'input_audio_tokens' and 'loss_mask' in return value for TransformerARSpeechDecoder
+            (2) Remove audio codec embedding from 'input_embeds'
+        """
+
+        source_encoded, source_encoded_lens = self.perception(
+            input_signal=batch["source_audio"], input_signal_length=batch["source_audio_lens"]
+        )
+
+        target_tokens = batch["target_tokens"]
+        if (diff := target_tokens.shape[1] - source_encoded.shape[1]) < 0:
+            target_tokens = torch.cat(
+                [
+                    target_tokens,
+                    (
+                        torch.ones(source_encoded.shape[0], abs(diff), device=source_encoded.device) * self.text_pad_id
+                    ).to(torch.long),
+                ],
+                dim=-1,
+            )
+        elif diff > 0:
+            target_tokens = target_tokens[:, : source_encoded.shape[1]]
+
+        with fp32_precision(), torch.no_grad():
+            target_codes, target_codes_lens = self.audio_codec.encode(
+                audio=batch["target_audio"], audio_len=batch["target_audio_lens"]
+            )
+        target_codes = target_codes.transpose(1, 2)  # (B, K, T) -> (B, T, K)
+
+        if (tl := target_codes.shape[1]) != (sl := source_encoded.shape[1]):
+            if tl < sl:
+                diff = sl - tl
+                source_encoded = source_encoded[:, :tl]
+                target_tokens = target_tokens[:, :tl]
+                torch.clamp_(source_encoded_lens, max=tl)
+            else:
+                diff = tl - sl
+                target_codes = target_codes[:, :sl]
+                torch.clamp_(target_codes_lens, max=sl)
+            if diff > 2:
+                logging.warning(
+                    f"A mismatch between source ({sl}) and target ({tl}) sequence length greater than 2 detected. "
+                    f"This may indicate significant desynchronization in longer sessions."
+                )
+
+        btt = target_tokens[..., None]
+        target_codes = torch.where(btt == self.text_bos_id, self.speech_bos_id, target_codes)
+        target_codes = torch.where(btt == self.text_eos_id, self.speech_eos_id, target_codes)
+        target_codes = torch.cat(
+            [
+                torch.full(
+                    [target_codes.shape[0], 1, target_codes.shape[-1]],
+                    fill_value=self.speech_delay_id,
+                    device=self.device,
+                    dtype=torch.long,
+                ),
+                target_codes[:, :-1],
+            ],
+            dim=1,
+        )
+
+        source_encoded_fc = []
+        target_codes_fc = []
+        target_tokens_fc = []
+        # over batch dimension
+        for i, target_code in enumerate(target_codes):
+            target_token = target_tokens[i]
+            encoded_user = source_encoded[i]
+            
+            if 'call_responses' in batch and 'instructions' in batch and batch['instructions'] is not None: # add function calling channel
+
+                sys_prompts = batch['instructions'][i]
+                sys_prompt_lens = batch['instructions_len'][i]
+                sys_prompts = sys_prompts[:sys_prompt_lens] # ignore pad tokens
+                call_responses = batch['call_responses'][i]
+                call_response_lengths = batch['call_response_lengths'][i]
+                call_response_steps =  batch['call_response_steps'][i]
+
+                if call_responses.shape[-1] > sys_prompts.shape[-1]:
+                    sys_prompt_pad = torch.full([(call_responses.shape[-1]-sys_prompts.shape[-1])], self.text_pad_id, device=sys_prompts.device)
+                    sys_prompts_extended = torch.cat([sys_prompts, sys_prompt_pad])
+                    call_responses_extened = call_responses
+                elif call_responses.shape[-1] < sys_prompts.shape[-1]:
+                    call_response_pad = torch.full([call_responses.shape[0], (sys_prompts.shape[-1]-call_responses.shape[-1])], self.text_pad_id, device=call_responses.device)
+                    call_responses_extened = torch.cat([call_responses, call_response_pad], axis=1)
+                    sys_prompts_extended = sys_prompts
+                else:
+                    sys_prompts_extended = sys_prompts
+                    call_responses_extened = call_responses
+                
+                # call_response_steps indicates when each function call occurs. Since we prepend the system instruction,
+                # we need to shift each call_response_step by adding the system instruction length to maintain correct timing
+                #call_response_steps_updated = call_response_steps + len(sys_prompts_extended) # update steps with system instruction
+                # update steps with system instruction if it is not -1 (pad tokens)
+
+                # Filter out padding values (-1) and add offset, then convert to tensor
+                valid_steps = call_response_steps[call_response_steps >= 0]
+                call_response_steps_updated = valid_steps + len(sys_prompts_extended)
+                call_response_steps_extended = torch.cat([torch.tensor([0]).to(self.device), call_response_steps_updated], axis=-1)
+                
+                call_responses_extended = torch.cat([sys_prompts_extended.unsqueeze(0), call_responses_extened], axis=0)
+                
+                call_response_lengths_extended = torch.cat([sys_prompt_lens.unsqueeze(0), call_response_lengths], axis=-1)
+                n_steps = len(call_response_steps_extended)
+
+                shift_length = 0
+                for j in range(n_steps):
+                    if call_response_steps_extended[j] >= 0:
+                        shift_length = call_response_steps_extended[j]
+                        if shift_length == 0:
+                            target_token = torch.cat([call_responses_extended[j], target_token], axis=0)
+                            encoded_user = torch.cat([torch.full([len(call_responses_extended[j]), encoded_user.shape[-1]], 0.0, device=encoded_user.device), encoded_user], axis=0)
+                            target_code= torch.cat([torch.full([len(call_responses_extended[j]), target_code.shape[-1]], self.speech_nosil_id, device=target_code.device), target_code], axis=0) # option 2
+                            #target_code = torch.cat([self.silence_tokens.repeat(len(call_responses_extended[j]), 1), target_code], axis=0)
+                            #silence_codes_agent = self.silence_tokens.repeat(len(call_responses_extended[j]), 1) # option 3
+                            #target_code = torch.cat([silence_codes_agent, target_code], axis=0)
+                            #silence_encoded_user = self.create_silence_encoded(silence_codes_agent)
+                            #encoded_user = torch.cat([silence_encoded_user, encoded_user], axis=0)
+                            
+                        else:
+                            target_token = torch.cat([target_token[:shift_length], call_responses_extended[j], target_token[shift_length:]], axis=0)
+                            encoded_user = torch.cat([encoded_user[:shift_length], torch.full([len(call_responses_extended[j]), encoded_user.shape[-1]], 0.0, device=encoded_user.device), encoded_user[shift_length:]], axis=0)
+                            #target_code = torch.cat([target_code[:shift_length], self.silence_tokens.repeat(len(call_responses_extended[j]), 1), target_code[shift_length:]], axis=0)
+                            target_code = torch.cat([target_code[:shift_length], torch.full([len(call_responses_extended[j]), target_code.shape[-1]], self.speech_nosil_id, device=target_code.device), target_code[shift_length:]], axis=0)                            
+                            #silence_codes_agent = self.silence_tokens.repeat(len(call_responses_extended[j]), 1)
+                            #silence_encoded_user = self.create_silence_encoded(silence_codes_agent)
+                            #encoded_user = torch.cat([encoded_user[:shift_length], silence_encoded_user, encoded_user[shift_length:]], axis=0)
+
+            elif 'instructions' in batch and batch['instructions'] is not None: # system instruction only data
+                sys_prompts = batch['instructions'][i]
+                sys_prompt_lens = batch['instructions_len'][i]
+                sys_prompts = sys_prompts[:sys_prompt_lens] # ignore pad tokens
+                sys_prompts_extended = sys_prompts
+                
+                target_token = torch.cat([sys_prompts_extended, target_token], axis=0)
+                #target_code = torch.cat([self.silence_tokens.repeat(len(sys_prompts_extended), 1), target_code], axis=0)
+                encoded_user = torch.cat([torch.full([len(sys_prompts_extended), encoded_user.shape[-1]], 0.0, device=encoded_user.device), encoded_user], axis=0)
+                target_code = torch.cat([torch.full([len(sys_prompts_extended), target_code.shape[-1]], self.speech_nosil_id, device=target_code.device), target_code], axis=0)
+
+            target_codes_fc.append(target_code)
+            target_tokens_fc.append(target_token)
+            source_encoded_fc.append(encoded_user)
+        
+        # Pad sequences to the same length
+        if 'instructions' in batch and batch['instructions'] is not None:       
+            target_tokens_fc = pad_sequence(target_tokens_fc, batch_first=True, padding_value=self.text_pad_id)
+            source_encoded_fc = pad_sequence(source_encoded_fc, batch_first=True, padding_value=0.0)
+            target_codes_fc = pad_sequence(target_codes_fc, batch_first=True, padding_value=self.speech_nosil_id)
+            
+            input_ids = torch.cat([target_codes_fc, target_tokens_fc[..., None]], dim=-1)
+        else:
+            input_ids = torch.cat([target_codes, target_tokens[..., None]], dim=-1)
+
+        if self._use_tp:
+            tp_world_size = self.device_mesh["tensor_parallel"].size()
+            if (remainder := (input_ids.shape[1] - 1) % tp_world_size) != 0:
+                input_ids = input_ids[:, :-remainder]
+                if 'instructions' in batch and batch['instructions'] is not None:
+                    source_encoded_fc = source_encoded_fc[:, :-remainder]
+                else:
+                    source_encoded = source_encoded[:, :-remainder]
+
+        text_inputs = input_ids[:, :-1, -1]  # (B, T-1)
+        text_labels = input_ids[:, 1:, -1]  # (B, T-1)
+        audio_inputs = input_ids[:, :-1, :-1]  # (B, T-1, K)
+        audio_labels = input_ids[:, 1:, :-1]  # (B, T-1, K)
+
+        input_embeds = self.embed_tokens(text_inputs)
+
+        if 'instructions' in batch and batch['instructions'] is not None:
+            input_embeds.add_(
+                source_encoded_fc[:, :-1] * self.cfg.get("duplex_user_channel_weight", 1.0)
+            )
+        else:
+            input_embeds.add_(
+                source_encoded[:, :-1] * self.cfg.get("duplex_user_channel_weight", 1.0)
+            )
+
+        loss_mask = torch.ones_like(
+            torch.cat([text_labels.unsqueeze(-1), audio_labels], dim=-1),
+            device=self.device,
+            dtype=torch.bool,
+        )
+
+        # [TODO] Recheck the loss mask since the base code does not include it.
+        # if self.cfg.get("mask_sequence_loss", True):
+        #     # set the mask based on the target_token_lens to disconsider sequence padding in loss
+        #     for i in range(batch["target_token_lens"].size(0)):
+        #         speech_end_idx = batch["target_token_lens"][i]
+        #         loss_mask[i, speech_end_idx:, :] = 0
+
+        #     # check new mask consistency
+        #     mask_lengths = loss_mask[:, :, 0].sum(-1)
+        #     assert torch.allclose(
+        #         batch["target_token_lens"].float(), mask_lengths.float(), atol=2.0
+        #     )
+
+        return {
+            "input_embeds": input_embeds,
+            "input_lens": source_encoded_lens - 1,
+            "output_lens": target_codes_lens - 1,
+            "text_labels": text_labels,
+            "input_audio_tokens": audio_inputs,
+            "audio_labels": audio_labels,
+            "loss_mask": loss_mask,
+        }
