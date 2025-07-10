@@ -219,7 +219,7 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
             (1) Add 'input_audio_tokens' and 'loss_mask' in return value for TransformerARSpeechDecoder
             (2) Remove audio codec embedding from 'input_embeds'
         """
-
+        
         source_encoded, source_encoded_lens = self.perception(
             input_signal=batch["source_audio"], input_signal_length=batch["source_audio_lens"]
         )
@@ -462,11 +462,19 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
             if dataset_batch is None:
                 continue  # some dataset is exhausted
 
-
-            results = self.offline_inference(
-                dataset_batch["source_audio"],
-                dataset_batch["source_audio_lens"],
-            )
+            
+            if 'instructions' in dataset_batch and dataset_batch['instructions'] is not None:
+                results = self.offline_inference_fc(
+                    dataset_batch["source_audio"],
+                    dataset_batch["source_audio_lens"],
+                    dataset_batch["instructions"],
+                    dataset_batch["instructions_len"],
+                )
+            else:
+                results = self.offline_inference(
+                    dataset_batch["source_audio"],
+                    dataset_batch["source_audio_lens"],
+                )
 
 
             with fp32_precision():
@@ -497,6 +505,9 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
                     "sample_id": dataset_batch["sample_id"][i] if "sample_id" in dataset_batch else i,
                     "dataset_name": name
                 }
+                if 'instructions' in dataset_batch and dataset_batch['instructions'] is not None:
+                    result_entry['sys_prompt'] = dataset_batch['instructions_raw_text'][i]
+                    result_entry['call_response'] = dataset_batch['call_responses_raw_text'][i]
                 self.validation_results[name].append(result_entry)
 
             self.asr_bleu.update_v2(
@@ -603,6 +614,7 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
                 * "audio": generated waveform of shape (B, T3) (`decode_audio=True`).
                 * "audio_len" output lengths as number of waveform samples of shape (B,) (when `decode_audio=True`).
         """
+        
         if input_signal.shape[1] > 22050 * 200:
             input_signal = input_signal[:, :22050 * 200]
             input_signal_lens = torch.clamp(input_signal_lens, max=22050 * 200)
@@ -901,7 +913,7 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
             (1) Add 'input_audio_tokens' and 'loss_mask' in return value for TransformerARSpeechDecoder
             (2) Remove audio codec embedding from 'input_embeds'
         """
-
+        
         source_encoded, source_encoded_lens = self.perception(
             input_signal=batch["source_audio"], input_signal_length=batch["source_audio_lens"]
         )
@@ -1103,3 +1115,120 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
             "audio_labels": audio_labels,
             "loss_mask": loss_mask,
         }
+
+    @torch.no_grad()
+    def offline_inference_fc(
+        self,
+        input_signal: torch.Tensor,
+        input_signal_lens: torch.Tensor,
+        sys_prompts: torch.Tensor,
+        sys_prompt_lens: torch.Tensor,
+        decode_audio: bool = True,
+    ) -> dict[str, torch.Tensor]:
+        """
+        Autoregressive prediction.
+
+        Args:
+            input_signal: a batch of waveforms with shape (B, T) with source sampling rate.
+            input_signal_lens: example lengths as number of samples of shape (B,).
+            decode_audio: bool, whether to decode audio codes to waveform.
+
+        Returns:
+            A dict with keys:
+                * "text": generated text, de-tokenized to strings, properly skipping text_pad_id; list of length B.
+                * "tokens_text": generated text tokens of shape (B, T2).
+                * "tokens_audio": generated audio codes of shape (B, T2, K) where `K=num_codebooks`.
+                * "tokens_len" output lengths as number of tokens of shape (B,).
+                * "audio": generated waveform of shape (B, T3) (`decode_audio=True`).
+                * "audio_len" output lengths as number of waveform samples of shape (B,) (when `decode_audio=True`).
+        """
+        
+        
+        input_embeds_system_prompt = self.embed_tokens(sys_prompts)
+        # No need this step since encoded_user is all zeros
+        #encoded_user = torch.full([len(sys_prompts), 2048], 0.0, device=input_signal.device)
+        #input_embeds.add_(encoded_user * self.cfg.get("duplex_user_channel_weight", 1.0))
+        if input_signal.shape[1] > 22050 * 200:
+            input_signal = input_signal[:, :22050 * 200]
+            input_signal_lens = torch.clamp(input_signal_lens, max=22050 * 200)
+
+        input_embeds, lengths = self.perception(
+            input_signal=input_signal,
+            input_signal_length=input_signal_lens,
+        )
+        
+        input_embeds = torch.cat([input_embeds_system_prompt, input_embeds], dim=1)
+        
+        B, T_local, H = input_embeds.shape
+
+        # Determine decoding length and pad if FSDP
+        if self._use_fsdp:
+            T_tensor = torch.tensor([T_local], device=input_embeds.device)
+            dist.all_reduce(T_tensor, op=dist.ReduceOp.MAX)
+            T = int(T_tensor.item())
+            if T > T_local:
+                last_frame = input_embeds[:, T_local - 1 : T_local, :]  # (B,1,H)
+                pad = last_frame.repeat(1, T - T_local, 1)  # (B, T-T_local, H)
+                input_embeds = torch.cat([input_embeds, pad], dim=1)
+        else:
+            T = T_local
+
+        # Apply channel weight
+        input_embeds *= self.cfg.get("duplex_user_channel_weight", 1.0)
+
+        # This cache is for self.llm
+        cache = DynamicCache()
+        # Call reset_input_and_kv_cache to enable cache for TransformerARSpeechDecoder
+        self.speech_generation.reset_input_and_kv_cache(use_cache=True)
+        gen_text = torch.empty(B, T, device=self.device, dtype=torch.long)
+        gen_audio = torch.empty(B, T, self._num_codebooks, device=self.device, dtype=torch.long)
+
+        # First step, use speech_delay token
+        input_embeds[:, 0] += self._get_bos_embedding()
+        first_audio = torch.full(
+            [B, 1, self._num_codebooks],
+            fill_value=self.speech_delay_id,
+            device=self.device,
+            dtype=torch.long,
+        )
+        ans = self(input_embeds[:, :1], cache=cache, input_audio_tokens=first_audio, loss_mask=None)
+        gen_text[:, 0] = ans["text_logits"][:, -1].argmax(dim=-1)
+        gen_audio[:, 0] = ans["audio_logits"][:, -1].argmax(dim=-1)
+
+        # Autoregressive loop
+        for t in range(1, T):
+            last_emb = self.embed_tokens(gen_text[:, t - 1])
+            input_embeds[:, t] += last_emb
+            current_audio = gen_audio[:, t - 1 : t, :]
+            ans = self(input_embeds[:, t : t + 1], cache=ans["cache"], input_audio_tokens=current_audio)
+            gen_text[:, t] = ans["text_logits"][:, -1].argmax(dim=-1)
+            gen_audio[:, t] = ans["audio_logits"][:, -1].argmax(dim=-1)
+        
+        # remove parts corresponding to system prompt
+        sys_prompt_batch_len = input_embeds_system_prompt.shape[-2]
+        
+        gen_text = gen_text[:, sys_prompt_batch_len:]
+        gen_audio = gen_audio[:, sys_prompt_batch_len:]
+        
+        # Trim back to local length if padded
+        if self._use_fsdp and T > T_local:
+            gen_text = gen_text[:, :T_local]
+            gen_audio = gen_audio[:, :T_local]
+
+        ans = {
+            "text": tokens_to_str(gen_text, lengths, tokenizer=self.tokenizer, pad_id=self.text_pad_id),
+            "tokens_text": gen_text,
+            "tokens_audio": gen_audio,
+            "tokens_len": lengths,
+        }
+
+        if decode_audio:
+            gen_audio_codes = replace_control_speech_codes(gen_audio, self._control_codes)
+            with fp32_precision(), torch.no_grad():
+                predicted_audio, predicted_audio_lens = self.audio_codec.decode(
+                    tokens=gen_audio_codes.transpose(1, 2), tokens_len=lengths
+                )
+            ans["audio"] = predicted_audio
+            ans["audio_len"] = predicted_audio_lens
+
+        return ans

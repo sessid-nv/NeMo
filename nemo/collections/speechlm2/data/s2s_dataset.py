@@ -151,8 +151,10 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
         num_turns = []
         call_responses, call_responses_lengths = [], []
         call_responses_times, call_responses_steps = [], []
+        call_responses_raw_text = []
         instruction_texts, instruction_text_lengths = [], []
-
+        instruction_raw_text = []
+        
         def get_step_by_time(text_start_time):
             text_start_step = (
                 text_start_time
@@ -172,11 +174,19 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
             call_response_lengths = []
             call_response_times = []
             call_response_steps = []
-
+            call_responses_raw_text = []
             for i in range(0, len(segments), 2):
                 pattern = r"<\|\d+\|>"
-                call, response = segments[i], segments[i+1]
-                call_response_text = " ".join([call.custom['function'], response.custom['function']])
+                call = segments[i]
+                call_responses_raw_text.append(call.custom['function'])
+                # Check if there's a response (next segment exists)
+                if i + 1 < len(segments):
+                    response = segments[i+1]
+                    call_response_text = " ".join([call.custom['function'], response.custom['function']])             
+                    call_responses_raw_text.append(response.custom['function'])
+                else:
+                    # Only call exists, no response
+                    call_response_text = call.custom['function']
                 output_text = re.sub(pattern, "", call_response_text)
                 output_text = re.sub(r'\s+', ' ', output_text).strip()
                 # The original code is overly complicated, but it essentially converts text to token IDs.
@@ -200,7 +210,7 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
                 )
                 call_response_times.append(text_start_time)
                 call_response_steps.append(text_start_step)
-            return call_responses, call_response_lengths, call_response_times, call_response_steps
+            return call_responses, call_response_lengths, call_response_times, call_response_steps, call_responses_raw_text
 
         def get_text_from_instruction(segment):
             pattern = r"<\|\d+\|>"
@@ -208,7 +218,7 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
             output_text = re.sub(r'\s+', ' ', output_text).strip()
             target_text = torch.as_tensor(self.tokenizer.text_to_ids(output_text))
             target_text_length = torch.as_tensor(len(target_text))
-            return target_text, target_text_length
+            return target_text, target_text_length, segment.text
 
         # iterate over all cut in a batch
         for id, cut in enumerate(cuts):
@@ -230,21 +240,23 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
                 function_segments = []
 
 
-            cur_instruction_text, cur_instruction_text_length = get_text_from_instruction(instruction_segment)
+            cur_instruction_text, cur_instruction_text_length, cur_instruction_raw_text = get_text_from_instruction(instruction_segment)
             instruction_texts.append(cur_instruction_text)
             instruction_text_lengths.append(cur_instruction_text_length)
+            instruction_raw_text.append(cur_instruction_raw_text)
             if len(function_segments) > 0:
-                cur_call_responses, cur_call_response_lengths, cur_call_response_times, cur_call_response_steps = get_text_from_segments_fc(function_segments)
+                cur_call_responses, cur_call_response_lengths, cur_call_response_times, cur_call_response_steps, cur_call_responses_raw_text = get_text_from_segments_fc(function_segments)
     
                 call_responses.append(collate_and_pad(cur_call_responses, get_pad_id(self.tokenizer))[0])
                 call_responses_lengths.append(cur_call_response_lengths)
                 call_responses_times.append(cur_call_response_times)
                 call_responses_steps.append(cur_call_response_steps)
+                call_responses_raw_text.append(cur_call_responses_raw_text)
 
         instruction_texts, instruction_text_lengths = collate_and_pad(instruction_texts, get_pad_id(self.tokenizer))
 
         if len(call_responses) > 0:
-            #import pdb; pdb.set_trace()
+            
             call_responses = collate_and_pad_2d(call_responses, get_pad_id(self.tokenizer)) # [b, t, l]
             call_responses_lengths= collate_and_pad_1d(call_responses_lengths) # [b, t]
             call_responses_times = collate_and_pad_1d(call_responses_times) # [b, t]
@@ -274,6 +286,8 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
             "call_response_steps": call_responses_steps,
             "instructions": instruction_texts, #None,
             "instructions_len": instruction_text_lengths, #None,
+            "instructions_raw_text": instruction_raw_text,
+            "call_responses_raw_text": call_responses_raw_text,
         }
 
 def collate_token_channel(
