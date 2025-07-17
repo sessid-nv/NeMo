@@ -456,9 +456,9 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
         hyps = [hyp.text for hyp in hyps]
         return hyps
 
-    def validation_step(self, batch: dict, batch_idx: int):
+    def validation_step(self, batch: dict, batch_idx: int):    
         for name, dataset_batch in batch.items():
-
+            metadata = dataset_batch.get('metadata', [{}] * len(dataset_batch['target_texts']))
             if dataset_batch is None:
                 continue  # some dataset is exhausted
 
@@ -503,7 +503,8 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
                     "speech_preds_transcribed": asr_hyps[i],
                     "speech_answers_transcribed": target_audio_hyps[i],
                     "sample_id": dataset_batch["sample_id"][i] if "sample_id" in dataset_batch else i,
-                    "dataset_name": name
+                    "dataset_name": name,
+                    "audio_filepath": metadata[i]['audio_filepath']
                 }
                 if 'instructions' in dataset_batch and dataset_batch['instructions'] is not None:
                     result_entry['sys_prompt'] = dataset_batch['instructions_raw_text'][i]

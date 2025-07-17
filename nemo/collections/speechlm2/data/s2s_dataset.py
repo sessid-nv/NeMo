@@ -117,6 +117,9 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
         source_tokens, source_token_lens = collate_token_channel(
             cuts, self.tokenizer, self.frame_length, roles=self.input_roles
         )
+        metadata = []
+        for id, cut in enumerate(cuts):
+            metadata.append({'audio_filepath': cut.id + '.wav'})
         return {
             "sample_id": [cut.id for cut in cuts],
             "source_audio": source_audio,
@@ -130,6 +133,7 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
             "target_texts": [
                 " ".join(s.text for s in cut.supervisions if s.speaker in self.output_roles) for cut in cuts
             ],
+            "metadata": metadata,
         }
 
     def __getitem__duplex_functioncalling_(self, cuts: CutSet) -> dict:
@@ -266,7 +270,9 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
             call_responses_lengths = None
             call_responses_times = None
             call_responses_steps = None
-        
+        metadata = []
+        for id, cut in enumerate(cuts):
+            metadata.append({'audio_filepath': cut.id + '.wav'})
         return {
             "sample_id": [cut.id for cut in cuts],
             "source_audio": source_audio,
@@ -288,6 +294,7 @@ class DuplexS2SDataset(torch.utils.data.Dataset):
             "instructions_len": instruction_text_lengths, #None,
             "instructions_raw_text": instruction_raw_text,
             "call_responses_raw_text": call_responses_raw_text,
+            "metadata": metadata,
         }
 
 def collate_token_channel(
