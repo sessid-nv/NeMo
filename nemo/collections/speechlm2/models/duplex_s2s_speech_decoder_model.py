@@ -458,11 +458,11 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
 
     def validation_step(self, batch: dict, batch_idx: int):    
         for name, dataset_batch in batch.items():
-            metadata = dataset_batch.get('metadata', [{}] * len(dataset_batch['target_texts']))
+            
             if dataset_batch is None:
                 continue  # some dataset is exhausted
 
-            
+            metadata = dataset_batch.get('metadata', [{}] * len(dataset_batch['target_texts']))
             if 'instructions' in dataset_batch and dataset_batch['instructions'] is not None:
                 results = self.offline_inference_fc(
                     dataset_batch["source_audio"],
