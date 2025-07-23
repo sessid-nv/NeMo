@@ -31,7 +31,7 @@ from transformers import DynamicCache
 
 from nemo.collections.audio.parts.utils.resampling import resample
 from nemo.collections.common.tokenizers import AutoTokenizer
-from nemo.collections.speechlm2.data.utils import get_pad_id
+from nemo.collections.speechlm2.data.utils import get_pad_id, deduplicate_results
 from nemo.collections.speechlm2.models.duplex_s2s_model import replace_control_speech_codes, tokens_to_str
 from nemo.collections.speechlm2.modules import TransformerARSpeechDecoder
 from nemo.collections.speechlm2.parts.hf_hub import HFHubMixin
@@ -411,6 +411,13 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
                 save_dir = os.path.join(self.trainer.log_dir, f"{prefix}_results")
             
             os.makedirs(save_dir, exist_ok=True)
+            
+            # Deduplicate results before saving
+            # Lhotse can produce duplicate samples during distributed inference (see:
+            # https://github.com/lhotse-speech/lhotse/blob/fda1a986e5e1e72a14c82049b4ee709fc09a81e6/lhotse/dataset/sampling/base.py#L349)
+            # We remove duplicates where the prefix before '_dup' exists in the dataset
+            for name, results in all_results.items():
+                all_results[name] = deduplicate_results(results)
             
             # Save combined results
             combined_file = os.path.join(save_dir, f"{prefix}_all_results.jsonl")

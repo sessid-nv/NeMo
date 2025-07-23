@@ -14,6 +14,7 @@
 import warnings
 import torch
 import torch.nn.functional as F
+import re
 from torch.nn.utils.rnn import pad_sequence
 
 def get_pad_id(tokenizer) -> int:
@@ -93,25 +94,61 @@ def collate_and_pad_2d(tensors, pad_id):
     # Stack into a single batch
     return torch.stack(padded_tensors)
 
-def get_3d_empty_tensor(batch_size, length, text_fill_id, speech_fill_id):
+def get_3d_empty_tensor(batch_size, length, text_fill_id, speech_fill_id=4033, n_speech_codebooks=4, decoder_reduction_factor=1):
+    """
+    Create a 3D empty tensor for compatibility with legacy code.
+    
+    This function is maintained for backward compatibility with older versions
+    of the codebase.
+    
+    """
     return torch.cat(
         [
             torch.full((batch_size, length, 1), text_fill_id),
             torch.full(
-                (batch_size, length, self.n_speech_codebooks * self.decoder_reduction_factor), speech_fill_id
+                (batch_size, length, n_speech_codebooks * decoder_reduction_factor), speech_fill_id
             ),
         ],
-        axis=2,
+        dim=2,
     )
 
-def collate_and_pad(inputs,text_pad_id,speech_pad_id=None):
+def collate_and_pad(inputs,text_pad_id,speech_pad_id=4033, n_speech_codebooks=4, decoder_reduction_factor=1):
     token_lengths = [len(seq) for seq in inputs]
     if len(inputs[0].shape) < 2:  # 1D sequences
         tokens = pad_sequence(inputs, batch_first=True, padding_value=text_pad_id)
     else:  # 2D sequences
         max_length = max(token_lengths)
-        tokens = get_3d_empty_tensor(len(inputs), max_length, text_pad_id, speech_pad_id)
+        tokens = get_3d_empty_tensor(len(inputs), max_length, text_pad_id, speech_pad_id, n_speech_codebooks, decoder_reduction_factor)
         for i in range(len(tokens)):
             tokens[i, : token_lengths[i], :] = inputs[i]
     
     return tokens, torch.LongTensor(token_lengths)
+
+
+def is_duplicate_sample_id(sample_id):
+    """Check if sample_id is a duplicate (contains '_dup' pattern)."""
+    return re.search(r"^.+_dup\d+", sample_id) is not None
+
+
+def deduplicate_results(results):
+    """Remove duplicate results where the prefix exists in the dataset."""
+    if not results:
+        return results
+    
+    # Collect all sample_ids
+    sample_ids = set()
+    for result in results:
+        sample_id = result.get('sample_id', '')
+        sample_ids.add(sample_id)
+    
+    # Filter out duplicates
+    filtered_results = []
+    for result in results:
+        sample_id = result.get('sample_id', '')
+        if is_duplicate_sample_id(sample_id):
+            prefix = sample_id.split('_dup')[0]
+            if prefix in sample_ids:
+                continue  # Remove this duplicate
+        filtered_results.append(result)
+    
+    return filtered_results
