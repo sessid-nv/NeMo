@@ -106,6 +106,12 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
         self._use_tp = False
         # Storage for collecting validation results across GPUs
         self.validation_results = defaultdict(list)
+        self.use_silence_tokens = self.cfg.get("use_silence_tokens", False)
+        if self.use_silence_tokens:
+            self.silence_tokens = self.generate_silence_tokens(16000, self._num_codebooks)
+            logging.info("Silence tokens enabled.")
+        else:
+            logging.info("Silence tokens disabled. Using speech_nosil_id for silence positions.")
         #self.silence_tokens = self.generate_silence_tokens(16000, self._num_codebooks)
 
     @property
@@ -1029,7 +1035,10 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
                         if shift_length == 0:
                             target_token = torch.cat([call_responses_extended[j], target_token], axis=0)
                             encoded_user = torch.cat([torch.full([len(call_responses_extended[j]), encoded_user.shape[-1]], 0.0, device=encoded_user.device), encoded_user], axis=0)
-                            target_code= torch.cat([torch.full([len(call_responses_extended[j]), target_code.shape[-1]], self.speech_nosil_id, device=target_code.device), target_code], axis=0) # option 2
+                            if self.use_silence_tokens:
+                                target_code= torch.cat([self.silence_tokens.repeat(len(call_responses_extended[j]), 1), target_code], axis=0)
+                            else:
+                                target_code= torch.cat([torch.full([len(call_responses_extended[j]), target_code.shape[-1]], self.speech_nosil_id, device=target_code.device), target_code], axis=0) 
                             #target_code = torch.cat([self.silence_tokens.repeat(len(call_responses_extended[j]), 1), target_code], axis=0)
                             #silence_codes_agent = self.silence_tokens.repeat(len(call_responses_extended[j]), 1) # option 3
                             #target_code = torch.cat([silence_codes_agent, target_code], axis=0)
@@ -1039,8 +1048,11 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
                         else:
                             target_token = torch.cat([target_token[:shift_length], call_responses_extended[j], target_token[shift_length:]], axis=0)
                             encoded_user = torch.cat([encoded_user[:shift_length], torch.full([len(call_responses_extended[j]), encoded_user.shape[-1]], 0.0, device=encoded_user.device), encoded_user[shift_length:]], axis=0)
+                            if self.use_silence_tokens:
+                                target_code = torch.cat([target_code[:shift_length], self.silence_tokens.repeat(len(call_responses_extended[j]), 1), target_code[shift_length:]], axis=0)
+                            else:
+                                target_code = torch.cat([target_code[:shift_length], torch.full([len(call_responses_extended[j]), target_code.shape[-1]], self.speech_nosil_id, device=target_code.device), target_code[shift_length:]], axis=0)                            
                             #target_code = torch.cat([target_code[:shift_length], self.silence_tokens.repeat(len(call_responses_extended[j]), 1), target_code[shift_length:]], axis=0)
-                            target_code = torch.cat([target_code[:shift_length], torch.full([len(call_responses_extended[j]), target_code.shape[-1]], self.speech_nosil_id, device=target_code.device), target_code[shift_length:]], axis=0)                            
                             #silence_codes_agent = self.silence_tokens.repeat(len(call_responses_extended[j]), 1)
                             #silence_encoded_user = self.create_silence_encoded(silence_codes_agent)
                             #encoded_user = torch.cat([encoded_user[:shift_length], silence_encoded_user, encoded_user[shift_length:]], axis=0)
@@ -1052,9 +1064,11 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
                 sys_prompts_extended = sys_prompts
                 
                 target_token = torch.cat([sys_prompts_extended, target_token], axis=0)
-                #target_code = torch.cat([self.silence_tokens.repeat(len(sys_prompts_extended), 1), target_code], axis=0)
                 encoded_user = torch.cat([torch.full([len(sys_prompts_extended), encoded_user.shape[-1]], 0.0, device=encoded_user.device), encoded_user], axis=0)
-                target_code = torch.cat([torch.full([len(sys_prompts_extended), target_code.shape[-1]], self.speech_nosil_id, device=target_code.device), target_code], axis=0)
+                if self.use_silence_tokens:
+                    target_code = torch.cat([self.silence_tokens.repeat(len(sys_prompts_extended), 1), target_code], axis=0)
+                else:
+                    target_code = torch.cat([torch.full([len(sys_prompts_extended), target_code.shape[-1]], self.speech_nosil_id, device=target_code.device), target_code], axis=0)
 
             target_codes_fc.append(target_code)
             target_tokens_fc.append(target_token)
@@ -1064,6 +1078,26 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
         if 'instructions' in batch and batch['instructions'] is not None:       
             target_tokens_fc = pad_sequence(target_tokens_fc, batch_first=True, padding_value=self.text_pad_id)
             source_encoded_fc = pad_sequence(source_encoded_fc, batch_first=True, padding_value=0.0)
+            
+            # Handle target_codes_fc padding based on silence token preference
+            # if self.use_silence_tokens:
+            #     # Custom padding with silence tokens since pad_sequence expects scalar values
+            #     max_len = max(code.shape[0] for code in target_codes_fc)
+            #     padded_codes = []
+            #     for code in target_codes_fc:
+            #         if code.shape[0] < max_len:
+            #             # Calculate how much padding is needed
+            #             pad_length = max_len - code.shape[0]
+            #             # Create silence token padding
+            #             silence_padding = self.silence_tokens.repeat(pad_length, 1)
+            #             # Concatenate original code with silence padding
+            #             padded_code = torch.cat([code, silence_padding], dim=0)
+            #             padded_codes.append(padded_code)
+            #         else:
+            #             padded_codes.append(code)
+            #     target_codes_fc = torch.stack(padded_codes, dim=0)
+            # else:
+            # With both options speech_nosil_id or silence tokens, the padding value is the same
             target_codes_fc = pad_sequence(target_codes_fc, batch_first=True, padding_value=self.speech_nosil_id)
             
             input_ids = torch.cat([target_codes_fc, target_tokens_fc[..., None]], dim=-1)
